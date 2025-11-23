@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audible 相関図</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f7f7;
+        }
+        .slide-content h3 {
+            border-left: 4px solid #F97316; /* Orange accent */
+            padding-left: 0.75rem;
+            margin-bottom: 1rem;
+        }
+    </style>
+</head>
+<body class="p-4 md:p-8 flex items-center justify-center min-h-screen">
+    
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        // Import all required Firestore functions
+        import { getFirestore, doc, setDoc, collection, query, orderBy, onSnapshot, getDocs, where } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        
+        // Log level for debugging
+        setLogLevel('Debug');
+
+        // Global Firebase Variables (Provided by Canvas Environment)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // Global UI and State variables
+        let db = null;
+        let auth = null;
+        let userId = null;
+        let isAuthReady = false;
+        let currentSlideIndex = 0;
+        let allSessions = [];
+        let currentSessionId = null;
+        let currentBookId = null;
+
+        // DOM elements
+        const bookListView = document.getElementById('book-list-view');
+        const slideshowWrapper = document.getElementById('slideshow-wrapper');
+        const bookListContainer = document.getElementById('book-list-container');
+        const slideContainer = document.getElementById('slide-container');
+        const pageIndicator = document.getElementById('page-indicator');
+        const prevBtn = document.getElementById('prev-btn');
+        const nextBtn = document.getElementById('next-btn');
+        const progressBar = document.getElementById('progress-bar');
+        const progressText = document.getElementById('progress-text');
+        const sessionList = document.getElementById('session-list');
+        const addBookTitle = document.getElementById('book-title-display');
+        const progressBookPart = document.getElementById('progress-book-part');
+        const addSessionBtn = document.getElementById('add-session-btn');
+        const initialLoading = document.getElementById('initial-loading');
+        const returnToListBtn = document.getElementById('return-to-list-btn');
+        const sessionDateDisplay = document.getElementById('session-date-display');
+
+        // Default Book Data (Hardcoded for initial presentation)
+        const allBooks = {
+            'crime-and-punishment-upper': {
+                id: 'crime-and-punishment-upper',
+                title: "罪と罰 (上巻)",
+                author: "ドストエフスキー",
+                reader: "西村俊彦",
+                bookPart: "上巻",
+                // This is the data used if no sessions exist yet
+                initialSessionData: {
+                    title: "ドストエフスキー『罪と罰』",
+                    reader: "西村俊彦",
+                    bookPart: "上巻",
+                    completionPoint: "第一篇 二【2】19:42",
+                    sessionStatus: "マルメラードフから家族の話を聞き始めたところ。",
+                    progress: 8,
+                    impressions: "貧困が人々の生活態度を悪化させ、それがさらに貧困を生む負の連鎖を感じました。特にマルメラードフの話から、貧困層にとっては逃れられない地獄への一本道がイメージされます。",
+                    timestamp: new Date().getTime(),
+                }
+            },
+            // Future books can be added here
+        };
+
+        // --- Firebase Initialization and Authentication ---
+
+        async function setupFirebase() {
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                    } else {
+                        // Sign in anonymously if no token is available or user is not signed in
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            // Using signInAnonymously is often the fallback
+                            await signInAnonymously(auth);
+                            // Ensure userId is set, even if anonymous
+                            userId = auth.currentUser?.uid || crypto.randomUUID(); 
+                        }
+                    }
+                    if (!isAuthReady) {
+                        isAuthReady = true;
+                        // Start the application flow: Show book list
+                        renderBookList();
+                    }
+                });
+            } catch (error) {
+                console.error("Firebase Initialization or Auth Error:", error);
+                if (initialLoading) initialLoading.textContent = '初期化中にエラーが発生しました。コンソールを確認してください。';
+            }
+        }
+        setupFirebase();
+
+        // --- View Navigation ---
+        
+        /**
+         * メインの本リストビューを表示
+         */
+        function showBookList() {
+            slideshowWrapper.classList.add('hidden');
+            bookListView.classList.remove('hidden');
+            currentBookId = null; // Unset the current book
+            renderBookList();
+        }
+        window.showBookList = showBookList; // Expose globally for the button
+
+        /**
+         * スライドショービュー（選択した本の詳細）を表示
+         * @param {string} bookId - 選択された本のID
+         */
+        function showSlideshow(bookId) {
+            if (!isAuthReady || !userId) return;
+            
+            currentBookId = bookId;
+            bookListView.classList.add('hidden');
+            slideshowWrapper.classList.remove('hidden');
+            
+            // Set static book details
+            const bookInfo = allBooks[bookId];
+            addBookTitle.textContent = `${bookInfo.title}`;
+            progressBookPart.textContent = bookInfo.bookPart;
+            
+            // Start loading sessions for the selected book
+            loadSessions(bookId);
+            
+            // Ensure initial loading state is visible until data comes in
+            slideContainer.innerHTML = '<div class="text-center text-gray-500 p-20">記録を読み込み中...</div>';
+            sessionList.innerHTML = '<li class="text-sm text-gray-500">記録を読み込み中...</li>';
+            addSessionBtn.disabled = true;
+            
+            // Bind return button action
+            returnToListBtn.onclick = showBookList;
+        }
+        window.showSlideshow = showSlideshow;
+
+        /**
+         * 本リストをレンダリングする
+         */
+        function renderBookList() {
+            bookListContainer.innerHTML = '';
+            Object.values(allBooks).forEach(book => {
+                const button = document.createElement('button');
+                button.className = 'w-full text-left p-6 bg-white hover:bg-gray-100 transition duration-150 rounded-xl shadow-lg border border-gray-200';
+                button.onclick = () => showSlideshow(book.id);
+                button.innerHTML = `
+                    <h3 class="text-xl font-bold text-gray-800">${book.title}</h3>
+                    <p class="text-sm text-gray-600 mt-1">著者: ${book.author} | 朗読者: ${book.reader}</p>
+                    <div class="mt-3 text-sm font-medium text-orange-500">記録を見る ▶</div>
+                `;
+                bookListContainer.appendChild(button);
+            });
+        }
+
+
+        // --- Firebase/Firestore Logic ---
+        
+        /**
+         * 現在のセッションデータをFirestoreに保存する
+         * @param {boolean} isNewSession - 新しい記録として保存する場合 true
+         */
+        async function saveCurrentSession(isNewSession) {
+            if (!db || !userId || !currentBookId) {
+                console.error("Database, User ID, or Book ID not ready.");
+                return;
+            }
+
+            const bookInfo = allBooks[currentBookId];
+            
+            // NOTE: UIから最新の進捗情報などを取得するロジックは未実装のため、一旦初期データ構造をベースにタイムスタンプを更新
+            // 将来的には、ユーザーが入力した最新のデータをここで取得する
+            const sessionToSave = {
+                ...bookInfo.initialSessionData, // 既存の構造を保持
+                timestamp: new Date().getTime(), // 記録した時点の静的なタイムスタンプを保存
+            };
+
+            const collectionPath = `artifacts/${appId}/users/${userId}/books/${currentBookId}/sessions`;
+            const docRef = collection(db, collectionPath);
+            
+            try {
+                await setDoc(doc(docRef), sessionToSave); // doc()でランダムIDを生成
+                alertBox('新しい読書記録をアーカイブに保存しました！', 'success');
+            } catch (e) {
+                console.error("Error adding document: ", e);
+                alertBox('保存中にエラーが発生しました。コンソールを確認してください。', 'error');
+            }
+        }
+        window.saveCurrentSession = saveCurrentSession;
+
+
+        /**
+         * Firestoreからセッションをリアルタイムで読み込む
+         * @param {string} bookId - 読み込む対象の本のID
+         */
+        function loadSessions(bookId) {
+            if (!db || !userId || !bookId) return;
+
+            const collectionPath = `artifacts/${appId}/users/${userId}/books/${bookId}/sessions`;
+            // クエリを定義し、タイムスタンプで降順にソート
+            const sessionsQuery = query(collection(db, collectionPath), orderBy("timestamp", "desc"));
+
+            // Real-time listener
+            onSnapshot(sessionsQuery, (snapshot) => {
+                const fetchedSessions = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }));
+                allSessions = fetchedSessions;
+                
+                renderArchiveList(allSessions);
+                addSessionBtn.disabled = false; // Enable the save button
+                
+                // 初回ロード時、または保存後に最新のセッションを表示
+                if (allSessions.length > 0) {
+                    const latestSessionId = allSessions[0].id;
+                    // 最新のセッションが表示されていない場合は、それを表示
+                    if (latestSessionId !== currentSessionId) {
+                        selectSession(latestSessionId);
+                    }
+                } else {
+                    // データがなければ、本の初期データを表示し、記録を促す
+                    const initialData = allBooks[bookId].initialSessionData;
+                    renderSession(initialData);
+                    slideContainer.innerHTML = '<div class="text-center text-gray-500 p-20 text-xl font-semibold">記録がありません。右下のボタンで最初の記録を保存してください。</div>';
+                }
+            }, (error) => {
+                console.error("Error fetching sessions: ", error);
+                slideContainer.innerHTML = '<div class="text-center text-red-500 p-20">記録の読み込み中にエラーが発生しました。</div>';
+            });
+        }
+        
+        /**
+         * アーカイブリストをレンダリングする
+         * @param {Array<Object>} sessions - セッションデータの配列
+         */
+        function renderArchiveList(sessions) {
+            sessionList.innerHTML = ''; // Clear list
+            if (sessions.length === 0) {
+                sessionList.innerHTML = '<li class="text-sm text-gray-500">まだ記録がありません。</li>';
+                return;
+            }
+
+            sessions.forEach(session => {
+                // タイムスタンプを人間が読める形式に変換
+                const date = new Date(session.timestamp);
+                const dateStr = date.toLocaleDateString('ja-JP', { month: '2-digit', day: '2-digit' });
+                const timeStr = date.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+                
+                const li = document.createElement('li');
+                li.className = `cursor-pointer p-2 rounded-lg text-sm transition duration-150 truncate ${session.id === currentSessionId ? 'bg-blue-200 font-semibold text-blue-800' : 'hover:bg-gray-200 text-gray-700'}`;
+                li.title = `${session.completionPoint}まで (${dateStr} ${timeStr})`;
+                li.innerHTML = `
+                    <span class="font-bold mr-1">${dateStr}</span>${timeStr}
+                `;
+                li.onclick = () => selectSession(session.id);
+                sessionList.appendChild(li);
+            });
+        }
+
+        /**
+         * 指定されたIDのセッションを選択し、スライドをレンダリングする
+         * @param {string} sessionId - 選択されたセッションのID
+         */
+        function selectSession(sessionId) {
+            currentSessionId = sessionId;
+            const selectedSession = allSessions.find(s => s.id === sessionId);
+            if (selectedSession) {
+                renderSession(selectedSession);
+                renderArchiveList(allSessions); // Highlight the selected item
+            }
+        }
+        window.selectSession = selectSession; // For initial selection logic
+
+        // --- UI Rendering Logic ---
+
+        // Slides Content Template
+        const generateSlidesContent = (sessionData) => {
+            // タイムスタンプをフォーマット
+            const recordDate = new Date(sessionData.timestamp);
+            const formattedDate = recordDate.toLocaleDateString('ja-JP', {
+                year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit'
+            });
+
+            return [
+                // ----------------------------------------------------
+                // ページ 1: 読書状況と感想の整理
+                // ----------------------------------------------------
+                {
+                    title: "読書状況と感想の整理",
+                    content: `
+                        <p class="text-sm font-semibold text-gray-500 mb-4">
+                            記録日時: ${formattedDate}
+                        </p>
+                        <div class="space-y-6">
+                            <div class="p-4 bg-gray-50 rounded-lg border">
+                                <h3 class="text-xl font-bold text-gray-800">視聴情報</h3>
+                                <ul class="list-disc list-inside ml-4 text-gray-700">
+                                    <li><b>作品名</b>: ${sessionData.title} (${sessionData.bookPart})</li>
+                                    <li><b>朗読者</b>: ${sessionData.reader}</li>
+                                    <li><b>視聴完了地点</b>: ${sessionData.completionPoint} まで</li>
+                                    <li><b>現在の状況</b>: ${sessionData.sessionStatus}</li>
+                                </ul>
+                            </div>
+                            <div class="p-4 bg-yellow-50 rounded-lg border-l-4 border-yellow-500">
+                                <h3 class="text-xl font-bold text-yellow-800">視聴を通して感じたこと</h3>
+                                <p class="text-gray-700 mt-2 leading-relaxed">
+                                    <b>キーワード</b>: 「貧困」「怠惰」「地獄への一本道」<br>
+                                    ${sessionData.impressions}
+                                </p>
+                                <p class="mt-4 text-sm text-yellow-600 italic">
+                                    これは当時のサンクト・ペテルブルクの社会状況と、主人公の「思想」の背景を理解する上で非常に重要な洞察です。
+                                </p>
+                            </div>
+                        </div>
+                    `
+                },
+                // ----------------------------------------------------
+                // ページ 2: 登場人物 相関図
+                // ----------------------------------------------------
+                {
+                    title: "登場人物 相関図 (第一篇 二まで)",
+                    content: `
+                        <h3 class="text-xl font-bold text-gray-800">現在の主要登場人物</h3>
+                        <div class="overflow-x-auto">
+                            <table class="min-w-full divide-y divide-gray-200 mt-4 rounded-lg shadow-sm">
+                                <thead class="bg-gray-50">
+                                    <tr>
+                                        <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">人物名</th>
+                                        <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">ラスコールニコフとの関係</th>
+                                        <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">役割/特徴</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="bg-white divide-y divide-gray-200 text-sm">
+                                    <tr><td class="px-3 py-4 font-medium text-gray-900">ラスコールニコフ</td><td class="px-3 py-4">主人公</td><td class="px-3 py-4">貧しい元学生。ある<b>「思想」</b>に囚われ、神経質で孤独。</td></tr>
+                                    <tr><td class="px-3 py-4">アリョーナ・イヴァーノヴナ</td><td class="px-3 py-4">大家/金貸し</td><td class="px-3 py-4">意地の悪い高利貸しの老女。主人公にいびり。</td></tr>
+                                    <tr><td class="px-3 py-4">マルメラードフ</td><td class="px-3 py-4">居酒屋で出会う</td><td class="px-3 py-4">元官吏。酒浸りで家族の金を使い込んでいる、哀れな男。</td></tr>
+                                    <tr><td class="px-3 py-4">カチェリーナ・イヴァーノヴナ</td><td class="px-3 py-4">マルメラードフの妻</td><td class="px-3 py-4">病気がちで気位が高いが、生活苦でヒステリック。</td></tr>
+                                    <tr><td class="px-3 py-4">ソーニャ</td><td class="px-3 py-4">マルメラードフの娘</td><td class="px-3 py-4">家族のため<b>「黄色い鑑札」</b>を受け取り体を売る。</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        
+                        <h3 class="text-xl font-bold text-gray-800 mt-6">相関のポイント</h3>
+                        <ul class="list-disc ml-6 text-gray-700 text-sm space-y-1">
+                            <li><b>ラスコールニコフ &harr; 大家</b>: 金銭的な借り/いびりによる支配関係。</li>
+                            <li><b>マルメラードフ家</b>: 悲劇的な家族関係。マルメラードフの放蕩が、ソーニャの犠牲の上に成り立っている。</li>
+                            <li><b>ラスコールニコフ → マルメラードフ家</b>: 一方的に悲劇を聞かされる立場だが、これが主人公の心に大きな影響を与える。</li>
+                        </ul>
+                    `
+                },
+                // ----------------------------------------------------
+                // ページ 3: 主なロケーションと雰囲気
+                // ----------------------------------------------------
+                {
+                    title: "主なロケーションと雰囲気",
+                    content: `
+                        <h3 class="text-xl font-bold text-gray-800">19世紀 サンクト・ペテルブルクの情景</h3>
+                        <div class="space-y-4 mt-4">
+                            <div class="p-4 bg-blue-50 rounded-lg border-l-4 border-blue-500 shadow-sm"><h4 class="font-bold text-lg text-blue-800">ラスコールニコフの屋根裏部屋</h4><p class="text-gray-700 text-sm"><b>特徴</b>: 窮屈で、まるで<b>「たんす」</b>のような狭い空間。</p><p class="text-gray-600 text-xs mt-1"><b>意味</b>: 主人公の閉塞した心理、孤独、そして<b>「思想」</b>が練られる場所を象徴。</p></div>
+                            <div class="p-4 bg-red-50 rounded-lg border-l-4 border-red-500 shadow-sm"><h4 class="font-bold text-lg text-red-800">アリョーナ・イヴァーノヴナの家</h4><p class="text-gray-700 text-sm"><b>特徴</b>: ラスコールニコフが予行演習に向かった、金貸しの家。</p><p class="text-gray-600 text-xs mt-1"><b>意味</b>: 物語の重大な事件の舞台となる、緊張感のある場所。</p></div>
+                            <div class="p-4 bg-green-50 rounded-lg border-l-4 border-green-500 shadow-sm"><h4 class="font-bold text-lg text-green-800">居酒屋（「酒場」）</h4><p class="text-gray-700 text-sm"><b>特徴</b>: 薄汚れており、酒に溺れる貧しい人々が集まる場所。</p><p class="text-gray-600 text-xs mt-1"><b>意味</b>: マルメラードフとの出会いの場。貧困層の悲惨な現実を象徴する。</p></div>
+                        </div>
+                    `
+                },
+                // ----------------------------------------------------
+                // ページ 4: ストーリーのポイントと今後の予感
+                // ----------------------------------------------------
+                {
+                    title: "ストーリーのポイントと今後の予感",
+                    content: `
+                        <div class="space-y-8">
+                            <div>
+                                <h3 class="text-xl font-bold text-gray-800">ここまでの物語の展開</h3>
+                                <ul class="list-decimal ml-6 text-gray-700 space-y-2 mt-2">
+                                    <li><b>ラスコールニコフの「予行演習」</b>: 大家の家を訪れ、その間取りや様子を詳細に観察。殺害計画の具体的な準備に取り掛かる。</li>
+                                    <li><b>恐怖と葛藤</b>: 計画の重大さに打ちのめされ、恐怖と嫌悪感を感じ、逃げ帰る。</li>
+                                    <li><b>マルメラードフとの出会い</b>: 居酒屋で元官吏マルメラードフと出会い、彼の悲劇的な身の上話を聞く。</li>
+                                    <li><b>ソーニャの悲劇の告白</b>: マルメラードフの語りにより、娘ソーニャが家族を救うために犠牲になっている状況を知る。</li>
+                                </ul>
+                            </div>
+                            
+                            <div>
+                                <h3 class="text-xl font-bold text-gray-800">今後の展開の予感</h3>
+                                <div class="p-4 bg-red-50 rounded-lg border-l-4 border-red-500 shadow-sm">
+                                    <ul class="list-disc ml-4 text-gray-700 space-y-2">
+                                        <li><b>計画の実行</b>: ラスコールニコフの<b>「思想」</b>は実行に移されるのか？実行の動機と方法は？</li>
+                                        <li><b>マルメラードフ家の行方</b>: 酔っ払いの父、病気の母、そして犠牲になっている娘ソーニャの運命は？</li>
+                                        <li><b>主人公の心理</b>: 貧困への嫌悪、殺人計画の恐怖、マルメラードフ一家の悲劇など、複数の重圧がラスコールニコフの精神にどう影響するか？</li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+                    `
+                }
+            ];
+        };
+
+
+        /**
+         * スライドの内容をレンダリングし、ナビゲーションの状態を更新する
+         * @param {Object} sessionData - 表示するセッションデータ
+         * @param {number} [index=0] - 表示するスライドのインデックス
+         */
+        function renderSession(sessionData, index = 0) {
+            const slides = generateSlidesContent(sessionData);
+            
+            // Header Update
+            // Note: addBookTitle and progressBookPart are already set in showSlideshow
+            
+            // Progress Bar Update
+            const progressValue = sessionData.progress || 0;
+            progressBar.style.width = `${progressValue}%`;
+            progressText.textContent = `${progressValue}%`;
+
+            // Render current slide
+            currentSlideIndex = index;
+            const slide = slides[currentSlideIndex];
+
+            // 1. コンテンツの更新
+            slideContainer.innerHTML = `
+                <h2 class="text-3xl font-extrabold mb-6 text-gray-900 border-b pb-2">${slide.title}</h2>
+                <div class="slide-content text-base leading-relaxed text-gray-700">
+                    ${slide.content}
+                </div>
+            `;
+
+            // 2. ページインジケータの更新
+            pageIndicator.textContent = `ページ ${currentSlideIndex + 1} / ${slides.length}`;
+
+            // 3. ボタンの有効/無効化
+            prevBtn.disabled = currentSlideIndex === 0;
+            nextBtn.disabled = currentSlideIndex === slides.length - 1;
+
+            // スクロールをトップに戻す
+            slideContainer.scrollTop = 0;
+        }
+        window.renderSession = renderSession;
+
+
+        /**
+         * 前/次のスライドに移動する
+         * @param {number} direction - 1は次へ、-1は前へ
+         */
+        function navigateSlide(direction) {
+            // 現在選択されているセッションデータを取得
+            const currentSession = allSessions.find(s => s.id === currentSessionId);
+            // データが存在しない場合は、初期データを使用
+            const sessionData = currentSession || allBooks[currentBookId]?.initialSessionData;
+
+            if (!sessionData) {
+                console.error("No session data available for navigation.");
+                return;
+            }
+
+            const slides = generateSlidesContent(sessionData);
+            const newIndex = currentSlideIndex + direction;
+
+            if (newIndex >= 0 && newIndex < slides.length) {
+                // navigateSlideでは、renderSessionに必要なセッションデータと新しいインデックスを渡す
+                renderSession(sessionData, newIndex);
+            }
+        }
+        window.navigateSlide = navigateSlide;
+        
+        /**
+         * カスタムアラートボックスを表示する
+         * @param {string} message - 表示するメッセージ
+         * @param {'success'|'error'} type - メッセージのタイプ
+         */
+        function alertBox(message, type) {
+            let container = document.getElementById('custom-alert-container');
+            if (!container) {
+                container = document.createElement('div');
+                container.id = 'custom-alert-container';
+                container.className = 'fixed top-4 right-4 z-50 space-y-2';
+                document.body.appendChild(container);
+            }
+
+            const alertDiv = document.createElement('div');
+            const bgColor = type === 'success' ? 'bg-green-500' : 'bg-red-500';
+            const shadowColor = type === 'success' ? 'shadow-green-700/50' : 'shadow-red-700/50';
+            
+            alertDiv.className = `p-4 rounded-lg text-white font-semibold transition-opacity duration-300 opacity-0 transform translate-y-2 ${bgColor} shadow-lg ${shadowColor}`;
+            alertDiv.textContent = message;
+
+            container.appendChild(alertDiv);
+            
+            // Animate in
+            setTimeout(() => {
+                alertDiv.classList.remove('opacity-0', 'translate-y-2');
+                alertDiv.classList.add('opacity-100', 'translate-y-0');
+            }, 50);
+
+            // Animate out and remove after 4 seconds
+            setTimeout(() => {
+                alertDiv.classList.remove('opacity-100', 'translate-y-0');
+                alertDiv.classList.add('opacity-0', 'translate-y-2');
+                setTimeout(() => alertDiv.remove(), 300);
+            }, 4000);
+        }
+
+        // --- Initialization ---
+        // Hide loading message immediately if it exists (for robustness)
+        if (initialLoading) initialLoading.classList.add('hidden');
+        
+    </script>
+    
+    <!-- Main Application Container -->
+    <div id="slideshow-wrapper" class="w-full max-w-7xl flex flex-col md:flex-row h-[85vh] bg-white rounded-xl shadow-2xl overflow-hidden hidden">
+        
+        <!-- Left Sidebar: Archive List -->
+        <aside id="archive-sidebar" class="w-full md:w-64 bg-gray-50 border-r p-4 overflow-y-auto">
+            <h2 class="text-lg font-bold text-gray-800 mb-4 border-b pb-2">📂 記録アーカイブ</h2>
+            <ul id="session-list" class="space-y-2">
+                <!-- Session items will be dynamically inserted here -->
+            </ul>
+            <button id="add-session-btn" onclick="saveCurrentSession(true)" class="mt-6 w-full py-2 px-4 bg-orange-500 text-white font-semibold rounded-lg shadow-md hover:bg-orange-600 transition duration-150 disabled:opacity-50" disabled>
+                ＋ 新しい記録として保存
+            </button>
+        </aside>
+
+        <!-- Right Content: Slide View -->
+        <div id="main-content" class="flex-1 flex flex-col h-full">
+            <!-- Header (Slide specific) -->
+            <header class="p-4 md:p-6 bg-gray-800 text-white flex flex-col">
+                <div class="flex justify-between items-start mb-2">
+                    <div class="flex flex-col">
+                        <button id="return-to-list-btn" class="text-sm font-semibold opacity-80 hover:opacity-100 transition duration-150 text-left mb-1">
+                            ◀ 本リストに戻る
+                        </button>
+                        <h1 class="text-2xl font-extrabold tracking-tight">
+                            🎧 <span id="book-title-display"></span>
+                        </h1>
+                    </div>
+                    <div class="text-right">
+                        <div id="page-indicator" class="text-sm font-medium opacity-80 mt-1"></div>
+                    </div>
+                </div>
+                
+                <!-- Progress Bar (読破率サクセスバー) -->
+                <div class="mt-2">
+                    <p class="text-sm font-semibold mb-1">読破率 (<span id="progress-book-part"></span>): <span id="progress-text">0%</span></p>
+                    <div class="w-full bg-gray-600 rounded-full h-2.5">
+                        <div id="progress-bar" class="bg-orange-500 h-2.5 rounded-full transition-all duration-500 ease-out" style="width: 0%"></div>
+                    </div>
+                </div>
+            </header>
+
+            <!-- Slide Content Area -->
+            <main id="slide-container" class="p-6 md:p-10 flex-grow relative overflow-y-auto">
+                <!-- Content will be injected here by JavaScript -->
+            </main>
+
+            <!-- Navigation -->
+            <footer class="p-4 bg-gray-100 border-t flex justify-between gap-4">
+                <button id="prev-btn" onclick="navigateSlide(-1)" disabled class="flex-1 py-3 px-6 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 transition duration-150 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center">
+                    <span class="mr-2">◀</span> 前のページへ
+                </button>
+                <button id="next-btn" onclick="navigateSlide(1)" class="flex-1 py-3 px-6 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 transition duration-150 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center">
+                    次のページへ <span class="ml-2">▶</span>
+                </button>
+            </footer>
+        </div>
+    </div>
+
+    <!-- Main View: Book List -->
+    <div id="book-list-view" class="w-full max-w-xl flex flex-col space-y-6">
+        <h1 class="text-3xl font-extrabold text-gray-900 border-b pb-3">📚 読書中のAudibleリスト</h1>
+        <div id="book-list-container" class="space-y-4">
+            <!-- Book buttons will be rendered here -->
+        </div>
+        <p id="initial-loading" class="text-center text-gray-500 p-4">データベース接続中...</p>
+    </div>
+
+</body>
+</html>
